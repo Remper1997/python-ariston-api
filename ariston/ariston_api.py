@@ -401,13 +401,19 @@ class AristonAPI:
     def _get_cached_menu_queries(
         self, gw_id: str, include_hybrid_items: bool
     ) -> Optional[tuple[str, ...]]:
-        """Return unexpired cached menu-item queries for a gateway, if any."""
+        """Return unexpired cached menu-item queries for a gateway, if any.
+
+        An expired cache is kept and its deadline renewed before discovery
+        runs. Successful discovery replaces it. If discovery fails, the next
+        polls keep using it until the new deadline.
+        """
         if not include_hybrid_items:
             return None
         expires_at = self._hybrid_menu_items_expires_at.get(gw_id)
         if expires_at is not None and time.time() >= expires_at:
-            self._hybrid_menu_items.pop(gw_id, None)
-            self._hybrid_menu_items_expires_at.pop(gw_id, None)
+            self._hybrid_menu_items_expires_at[gw_id] = (
+                time.time() + _INCOMPLETE_MENU_CACHE_TTL_SECONDS
+            )
             return None
         return self._hybrid_menu_items.get(gw_id)
 

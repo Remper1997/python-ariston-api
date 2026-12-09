@@ -1,6 +1,7 @@
 """Tests for authenticated cloud API requests."""
 
 import asyncio
+import time
 import unittest
 from unittest.mock import AsyncMock, call, patch
 
@@ -608,6 +609,69 @@ class AristonAPIRequestTests(unittest.TestCase):
                 self.assertEqual(raised.exception.args[0], 429)
                 self.assertEqual(api._hybrid_menu_items["gw-1"], grouped)
                 self.assertNotIn("gw-1", api._hybrid_menu_items_expires_at)
+
+    def test_grouped_menu_cache_survives_failed_discovery_after_expiry(self):
+        grouped = ("124,119", "349,348")
+        for is_async in (False, True):
+            with self.subTest(is_async=is_async):
+                api = AristonAPI("user", "password", api_url="https://example.test/api/")
+                requests = []
+                failing = set()
+
+                def handle(path):
+                    requested = path.split("menuItems=", 1)[1]
+                    requests.append(requested)
+                    if requested in failing:
+                        raise ConnectionException(550)
+                    if requested in ("123,125,115", "337,340,341", "127"):
+                        return []
+                    return [{"id": int(item_id)} for item_id in requested.split(",")]
+
+                async def async_handle(path, *, retry_on_http_500=True):
+                    return handle(path)
+
+                def poll():
+                    requests.clear()
+                    if is_async:
+                        return asyncio.run(
+                            api.async_get_menu_items("gw-1", include_hybrid_items=True)
+                        )
+                    return api.get_menu_items("gw-1", include_hybrid_items=True)
+
+                with patch.object(api, "_get", side_effect=handle), patch.object(
+                    api, "_async_get", new=AsyncMock(side_effect=async_handle)
+                ):
+                    poll()  # discovery
+                    failing = {"124,119,349,348"}
+                    with self.assertRaises(ConnectionException):
+                        poll()  # the combined request fails: grouped mode starts
+                    failing = set()
+                    poll()  # discovery in grouped mode
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], grouped)
+
+                    failing = {"349,348"}  # a persistent 550
+                    with self.assertRaises(ConnectionException):
+                        poll()
+                    api._hybrid_menu_items_expires_at["gw-1"] = 0.0
+                    with self.assertRaises(ConnectionException):
+                        poll()  # discovery after expiry fails
+                    self.assertEqual(
+                        requests, ["124,119", "123,125,115", "349,348"]
+                    )
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], grouped)
+                    self.assertGreater(
+                        api._hybrid_menu_items_expires_at["gw-1"], time.time()
+                    )
+
+                    with self.assertRaises(ConnectionException):
+                        poll()  # the kept cache, not another discovery
+                    self.assertEqual(requests, list(grouped))
+
+                    failing = set()
+                    api._hybrid_menu_items_expires_at["gw-1"] = 0.0
+                    poll()  # discovery after expiry succeeds
+                    self.assertEqual(api._hybrid_menu_items["gw-1"], grouped)
+                    self.assertNotIn("gw-1", api._hybrid_menu_items_expires_at)
 
     def test_incomplete_menu_discovery_expires_and_recovers_skipped_id(self):
         for is_async in (False, True):
